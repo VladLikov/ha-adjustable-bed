@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from ..command_start import CommandStartExpired
 from ..position_profile import PositionProfile
 from .keeson import KeesonController
 
@@ -236,6 +237,8 @@ class CalibratedKeesonController(KeesonController):
                 await self.write_command(
                     self._build_command(COMMANDS[axis, up]), repeat_count=1, repeat_delay_ms=100
                 )
+        except CommandStartExpired:
+            raise
         except TimeoutError as err:
             raise TimeoutError(
                 f"Calibrated position: {axis} {'up' if up else 'down'} write did not complete "
@@ -283,7 +286,8 @@ class CalibratedKeesonController(KeesonController):
             await asyncio.sleep(PROBE_DURATION)
         finally:
             try:
-                await self._feedback_stop_cleanup(session, sys.exception())
+                if not isinstance(sys.exception(), CommandStartExpired):
+                    await self._feedback_stop_cleanup(session, sys.exception())
             finally:
                 self._set_motion(None)
 
@@ -421,6 +425,9 @@ class CalibratedKeesonController(KeesonController):
                     current,
                     target,
                 )
+        except CommandStartExpired:
+            movement_attempted = False
+            raise
         except TimeoutError as err:
             raise TimeoutError(
                 "Calibrated position: position operation timed out; STOP requested"

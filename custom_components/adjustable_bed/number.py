@@ -474,6 +474,10 @@ class AdjustableBedPositionNumber(AdjustableBedEntity, NumberEntity):
         self._unregister_callback = self._coordinator.register_position_callback(
             self._handle_position_update
         )
+        if self.entity_description.position_key in self._coordinator.feedback_seek_axes:
+            self.async_on_remove(
+                self._coordinator.register_connection_state_callback(self._handle_position_update)
+            )
 
     async def async_will_remove_from_hass(self) -> None:
         """Run when entity is removed from hass."""
@@ -482,14 +486,17 @@ class AdjustableBedPositionNumber(AdjustableBedEntity, NumberEntity):
         await super().async_will_remove_from_hass()
 
     @callback
-    def _handle_position_update(self, _position_data: dict[str, float]) -> None:
+    def _handle_position_update(self, _update: dict[str, float] | bool) -> None:
         """Handle position data update."""
         self.async_write_ha_state()
 
     @property
     def native_value(self) -> float | None:
         """Return the current position (angle in degrees, or percentage for Keeson/Ergomotion)."""
-        position = self._coordinator.position_data.get(self.entity_description.position_key)
+        axis = self.entity_description.position_key
+        if axis in self._coordinator.feedback_seek_axes and not self._coordinator.is_connected:
+            return None
+        position = self._coordinator.position_data.get(axis)
         if position is None:
             return None
 

@@ -41,9 +41,10 @@ and BLE client, including re-subscription on the same client. After disconnect,
 covers report an unknown position instead of inventing zero. A cached
 measurement is not accepted as fresh feedback for the next seek.
 
-A calibrated position request expires if command-lock waiting, connection and
-initialization take more than 10 seconds. The age is checked before preparation,
-after preparation and immediately before handing the command to the controller.
+A calibrated position request has 10 seconds to start its first movement write.
+The budget covers the command queue, connection, authentication, feedback
+acquisition and the wait for the BLE write lock. Flat and Zero Gravity buttons
+use the same budget on a feedback-enabled frame. STOP can always be requested.
 An expired request never starts acquisition probes or target movement. A new
 explicit request is needed once the connection is ready. This is a request-age
 policy, not a shorter BLE transport timeout: an in-flight connection and its
@@ -112,7 +113,7 @@ Local v1/v2 users must restore v2 first and v1 second before replacing the sourc
 Never run either local patch installer on the fork.
 
 
-## Experimental native targets for confirmed Ergomotion 633 (askona.6)
+## Experimental native targets for confirmed Ergomotion 633
 
 Enable **Experimental native positions (confirmed Ergomotion 633 only; no motion
 probes)** in the same options form. It is disabled by default and requires the
@@ -122,10 +123,11 @@ motion-probe option do not control position seeking. The preceding directional
 seek description applies only with this new toggle off.
 
 The Askona Android 5.4.2 CustomPreset slider path supplies a single absolute
-head/feet pair. This mode sends that pair once through the existing serialized
-GATT writer. It does not pulse direction commands or send STOP on successful
-completion. Both axes must have fresh feedback from this subscription: the
-unchanged coordinate is taken from the same snapshot, never filled with zero.
+head/feet pair. The integration keeps the latest request for each axis and
+combines overlapping requests in a serialized GATT write. A new target for
+the same axis supersedes its previous target. When only one axis is requested,
+the other coordinate comes from a fresh measurement on the current connection.
+Both coordinates are checked again under the BLE write lock.
 Initial feedback is awaited passively for up to 5 seconds; absence fails before
 sending any movement. This may still fail on a cold connection that sends no
 unsolicited notification. No motion-based fallback is attempted.
@@ -137,15 +139,28 @@ always comes from actual notifications. Low raw-byte fractions are not native
 app coordinates. This intentionally replaces raw-calibration scaling in this
 mode. It does not change HomeKit inversion or Yandex configuration.
 
-The write has a 2-second timeout with no retry on uncertain delivery. During
-observation the existing 1-second freshness requirement applies, with 5 seconds
-without coordinate progress and a 60-second operation watchdog. These are local
-watchdogs, not timings extracted from the app. Target completion requires a
-post-dispatch notification at or beyond the quantized target. Lost connection,
-cancellation, timeout or reverse motion triggers best-effort directional STOP
-on the pinned connection. Physical cancellation of autonomous native targets by
-that STOP is **unverified**; the native app slider path did not establish it.
-Do not assume a successful STOP write proves mechanical stopping.
+The GATT write has a 2-second timeout. After acknowledgement the first valid
+position report has a separate 2-second window. Subsequent reports can be up
+to 1 second apart. Five seconds without progress on any requested axis aborts
+the move. The overall movement limit is 60 seconds. Completion requires each
+requested coordinate to stay within one hardware step of its target, at the
+same measured coordinate across reports at least 0.5 seconds apart. A larger
+overshoot is reported as an error. Uncertain delivery does not trigger a retry.
+
+The cover attributes show `last_measured_position`, `last_measured_at`,
+`position_command_target`, `position_command_status`, request/completion times
+and, after a failure, `position_command_error`. Status is tracked separately
+for the back and legs. Idle disconnection makes the current position unknown
+while preserving the last measurement and its timestamp for inspection.
+
+`bed_action`, `bed_action_status` and `bed_action_error` report the most recent
+STOP, Flat or Zero Gravity action on both covers. A status of `sent` records
+transport delivery. Only measured feedback confirms a position.
+
+Cancellation and movement errors request a directional STOP on the original
+connection. Failure to deliver an explicit STOP is reported to the caller.
+The physical effect of that command on an autonomous target still needs
+hardware verification.
 
 Evidence: the 633 slider, mapper and state paths in the complete Android 5.4.2
 artifact were checked against DEX smali. This is partial, non-clean-room personal

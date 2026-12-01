@@ -21,6 +21,7 @@ from bleak.exc import BleakError
 if TYPE_CHECKING:
     from ..coordinator import AdjustableBedCoordinator
 
+from ..command_start import begin_movement_write
 from ..const import (
     POSITION_CHECK_INTERVAL,
     POSITION_STALL_COUNT,
@@ -512,6 +513,10 @@ class BedController(ABC):
                 # Acquire BLE lock for each individual write to prevent conflicts
                 # with concurrent position reads during movement
                 async with self._ble_lock:
+                    if effective_cancel is not None and effective_cancel.is_set():
+                        return
+                    if effective_cancel is self._coordinator.cancel_command:
+                        begin_movement_write()
                     if wall_clock_pacing:
                         write_started = asyncio.get_running_loop().time()
                     await client.write_gatt_char(char_uuid, command, response=response)
@@ -608,6 +613,11 @@ class BedController(ABC):
     def position_motion(self) -> tuple[str | None, bool | None]:
         """Axis and direction of a controller-owned seek, if any."""
         return None, None
+
+    def position_motion_for_axis(self, axis: str) -> bool | None:
+        """Return the direction of this axis while a position request is active."""
+        moving_axis, direction = self.position_motion
+        return direction if axis == moving_axis else None
 
     async def async_feedback_seek(self, axis: str, target: float) -> None:
         """Acquire fresh feedback and seek, inside the coordinator command lock."""

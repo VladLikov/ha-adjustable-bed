@@ -12,6 +12,7 @@ import time
 import traceback
 from collections import deque
 from collections.abc import Callable, Coroutine
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -43,6 +44,7 @@ from .adapter import (
 )
 from .address_lock import async_get_connect_lock
 from .ble_auth import is_ble_authentication_error, is_ble_pairing_auth_failure
+from .command_start import CommandStartExpired, check_command_start_deadline, command_start_budget
 from .const import (
     ADAPTER_AUTO,
     BED_MOTOR_PULSE_DEFAULTS,
@@ -156,6 +158,7 @@ from .detection import (
     refine_qrrm_protocol_from_device_info,
 )
 from .diagnostic_payloads import new_connection_attempt_details
+from .position_profile import CONF_NATIVE_633_POSITION
 from .unsupported import (
     create_pairing_required_issue,
     delete_pairing_required_issue,
@@ -206,15 +209,12 @@ class NoControllerError(Exception):
     """Raised when no controller is available."""
 
 
-def _check_command_start_deadline(deadline: float | None) -> None:
-    if deadline is not None and time.monotonic() >= deadline:
-        _LOGGER.warning(
-            "Calibrated position command expired while waiting for connection or command lock; "
-            "no motor operation will be started"
-        )
-        raise TimeoutError(
-            "Calibrated position command expired before motor control; send a new command"
-        )
+@dataclass
+class _NativePositionRequest:
+    target: float
+    deadline: float
+    result: asyncio.Future[BaseException | None]
+    dispatched_to: BedController | None = None
 
 
 class AdjustableBedCoordinator:
@@ -330,7 +330,12 @@ class AdjustableBedCoordinator:
 
         # Position data from notifications
         self._position_data: dict[str, float] = {}
+        self._last_position_measurements: dict[str, tuple[float, datetime]] = {}
+        self._position_requests: dict[str, dict[str, Any]] = {}
+        self._last_bed_action: dict[str, Any] = {}
         self._feedback_seek_axes: tuple[str, ...] = ()
+        self._native_position_requests: dict[str, _NativePositionRequest] = {}
+        self._native_dispatch_failures = 0
         self._position_callbacks: set[Callable[[dict[str, float]], None]] = set()
         self._controller_state: dict[str, Any] = {}
         self._controller_state_callbacks: set[Callable[[dict[str, Any]], None]] = set()
@@ -3288,11 +3293,13 @@ class AdjustableBedCoordinator:
         """
         if cancel_running:
             # Cancel any running command immediately
+            self._finish_native_position_requests(asyncio.CancelledError())
             self._cancel_counter += 1
             self._cancel_command.set()
 
         # Capture cancel count at entry to detect if we get cancelled while waiting
         entry_cancel_count = self._cancel_counter
+        previous_failures = self._native_dispatch_failures
 
         async with self._command_lock:
             # Cancel disconnect timer while command is in progress to prevent mid-command disconnect
@@ -3307,6 +3314,7 @@ class AdjustableBedCoordinator:
                 return
 
             try:
+                self._check_native_predecessor(previous_failures)
                 # Clear cancel signal for this command
                 self._cancel_command.clear()
 
@@ -3365,9 +3373,16 @@ class AdjustableBedCoordinator:
 
     async def async_stop_command(self) -> None:
         """Immediately stop any running command and send stop to bed."""
+        if self._feedback_seek_axes:
+            await self.async_track_bed_action("stop", self._async_send_stop_command())
+        else:
+            await self._async_send_stop_command()
+
+    async def _async_send_stop_command(self) -> None:
         _LOGGER.info("Stop requested - cancelling current command")
 
         # Signal cancellation to any running command
+        self._finish_native_position_requests(asyncio.CancelledError())
         self._cancel_counter += 1
         self._cancel_command.set()
 
@@ -3381,11 +3396,11 @@ class AdjustableBedCoordinator:
             try:
                 if not await self.async_ensure_connected(reset_timer=False):
                     _LOGGER.error("Cannot send stop: not connected to bed")
-                    return
+                    raise ConnectionError("STOP could not be sent: not connected to bed")
 
                 if self._controller is None:
                     _LOGGER.error("Cannot send stop: no controller available")
-                    return
+                    raise NoControllerError("STOP could not be sent: no controller available")
 
                 try:
                     await self._async_refresh_controller_auth()
@@ -3406,6 +3421,10 @@ class AdjustableBedCoordinator:
                 # Use controller's stop_all method which knows the correct protocol
                 await self._controller.stop_all()
                 _LOGGER.info("Stop command sent")
+            except Exception:
+                if self.entry.data.get(CONF_NATIVE_633_POSITION) is True:
+                    self._native_dispatch_failures += 1
+                raise
             finally:
                 if self._client is not None and self._client.is_connected:
                     # Disconnect immediately if configured to do so
@@ -3497,6 +3516,8 @@ class AdjustableBedCoordinator:
                 except asyncio.CancelledError:
                     pass
                 except Exception as err:
+                    if operation_name == "native_position":
+                        raise
                     _LOGGER.debug(
                         "Controller %s raised while cancelling: %s",
                         operation_name,
@@ -3526,13 +3547,17 @@ class AdjustableBedCoordinator:
         read_positions_after_operation: bool,
         operation_name: str,
         preparation_deadline: float | None = None,
+        on_first_write: Callable[[], None] | None = None,
     ) -> T | None:
         """Execute a controller operation with shared locking and connection handling."""
         if cancel_running:
+            if operation_name != "native_position":
+                self._finish_native_position_requests(asyncio.CancelledError())
             self._cancel_counter += 1
             self._cancel_command.set()
 
         entry_cancel_count = self._cancel_counter
+        previous_failures = self._native_dispatch_failures
 
         async with self._command_lock:
             self._cancel_disconnect_timer()
@@ -3546,9 +3571,11 @@ class AdjustableBedCoordinator:
                 return None
 
             try:
-                _check_command_start_deadline(preparation_deadline)
+                if cancel_running:
+                    self._check_native_predecessor(previous_failures)
+                check_command_start_deadline(preparation_deadline)
                 controller = await self._async_prepare_controller_operation(operation_name)
-                _check_command_start_deadline(preparation_deadline)
+                check_command_start_deadline(preparation_deadline)
                 if self._cancel_counter > entry_cancel_count or self._cancel_command.is_set():
                     _LOGGER.debug("Controller %s cancelled during preparation", operation_name)
                     if raise_on_lock_cancel:
@@ -3569,13 +3596,22 @@ class AdjustableBedCoordinator:
                         self._async_poll_positions_during_movement(poll_stop)
                     )
 
+                budget = None
                 try:
-                    operation_task = asyncio.create_task(operation_fn(controller))
+                    with command_start_budget(preparation_deadline, on_first_write) as budget:
+                        operation_task = asyncio.create_task(operation_fn(controller))
                     result = await self._async_wait_for_controller_operation(
                         operation_task,
                         operation_name=operation_name,
                         raise_on_cancel=raise_on_lock_cancel,
                     )
+                except Exception:
+                    if operation_name == "native_position" and budget is not None and budget.started:
+                        # The write may have reached the device, or its release failed.
+                        # Invalidate operations already waiting for this lock before
+                        # releasing it. A later explicit command has a fresh generation.
+                        self._native_dispatch_failures += 1
+                    raise
                 finally:
                     self._last_command_end = datetime.now(UTC)
                     self._active_operation_name = None
@@ -3629,16 +3665,21 @@ class AdjustableBedCoordinator:
         command_fn: Callable[[BedController], Coroutine[Any, Any, None]],
         cancel_running: bool = True,
         skip_disconnect: bool = False,
+        *,
+        expire_before_movement: bool = False,
     ) -> None:
         """Execute a controller command with proper serialization."""
         await self._async_execute_controller_operation(
             command_fn,
             cancel_running=cancel_running,
             skip_disconnect=skip_disconnect,
-            raise_on_lock_cancel=False,
+            raise_on_lock_cancel=expire_before_movement,
             enable_position_polling=True,
             read_positions_after_operation=True,
             operation_name="command",
+            preparation_deadline=(
+                time.monotonic() + CALIBRATED_COMMAND_START_TIMEOUT if expire_before_movement else None
+            ),
         )
 
     async def async_execute_controller_query(
@@ -3809,6 +3850,8 @@ class AdjustableBedCoordinator:
         self._position_data[position] = angle
         # Track notification timing for diagnostics (issue #168)
         self._last_notify_received = datetime.now(UTC)
+        if position in self._feedback_seek_axes:
+            self._last_position_measurements[position] = (angle, self._last_notify_received)
         # Copy to safely iterate while callbacks might unregister themselves
         for callback_fn in list(self._position_callbacks):
             try:
@@ -3826,6 +3869,53 @@ class AdjustableBedCoordinator:
         for axis in axes:
             self._position_data.pop(axis, None)
         self.notify_position_listeners()
+
+    def position_attributes(self, axis: str) -> dict[str, Any]:
+        """Report measured history and the latest request independently of the link."""
+        attrs = self._last_bed_action | self._position_requests.get(axis, {})
+        if measurement := self._last_position_measurements.get(axis):
+            value, received_at = measurement
+            attrs["last_measured_position"] = value
+            attrs["last_measured_at"] = received_at.isoformat(timespec="seconds")
+        return attrs
+
+    async def _async_track_position_request(
+        self, axis: str, target: float, operation: Coroutine[Any, Any, None]
+    ) -> None:
+        """Publish the outcome of the latest request for this axis to HA."""
+        request = {"position_command_target": target}
+        self._position_requests[axis] = request
+        await self._async_report_command(request, "position_command", operation, "reached")
+
+    async def async_track_bed_action(self, name: str, operation: Coroutine[Any, Any, None]) -> None:
+        """Report transport delivery for STOP and presets separately from measured position."""
+        request = {"bed_action": name}
+        self._last_bed_action = request
+        await self._async_report_command(request, "bed_action", operation, "sent")
+
+    async def _async_report_command(
+        self, request: dict[str, Any], prefix: str,
+        operation: Coroutine[Any, Any, None], success_status: str,
+    ) -> None:
+        # A newer request installs a different dictionary before an older one
+        # finishes. A late outcome therefore only updates its own record.
+        request[f"{prefix}_status"] = "pending"
+        request[f"{prefix}_requested_at"] = datetime.now(UTC).isoformat()
+        self.notify_position_listeners()
+        try:
+            await operation
+        except asyncio.CancelledError:
+            request[f"{prefix}_status"] = "cancelled"
+            raise
+        except Exception as err:
+            request[f"{prefix}_status"] = "failed"
+            request[f"{prefix}_error"] = str(err) or type(err).__name__
+            raise
+        else:
+            request[f"{prefix}_status"] = success_status
+        finally:
+            request[f"{prefix}_finished_at"] = datetime.now(UTC).isoformat()
+            self.notify_position_listeners()
 
     def notify_position_listeners(self) -> None:
         """Publish measured position or motion changes to native entities."""
@@ -4132,6 +4222,119 @@ class AdjustableBedCoordinator:
             except Exception as err:
                 _LOGGER.warning("Connection state callback error: %s", err)
 
+    def _check_native_predecessor(self, previous_failures: int) -> None:
+        if self._native_dispatch_failures != previous_failures:
+            raise ConnectionError(
+                "Previous native target or STOP failed; queued command was not sent"
+            )
+
+    def _finish_native_position_requests(self, error: BaseException | None) -> None:
+        if not self._native_position_requests:
+            return
+        for request in self._native_position_requests.values():
+            request.result.set_result(error)
+        self._native_position_requests = {}
+
+    async def _async_native_position(self, axis: str, target: float, deadline: float) -> None:
+        """One paired 633 operation owns both goals; each caller waits for its own goal."""
+        from .beds.keeson_native import Native633KeesonController
+
+        pending = self._native_position_requests
+        previous = pending.get(axis)
+        if previous is not None and previous.target == target:
+            error = await asyncio.shield(previous.result)
+            if error is not None:
+                raise error
+            return
+
+        # Replace the dictionary, so a finishing older invocation cannot clear newer goals.
+        batch = dict(pending)
+        if previous is not None:
+            previous.result.set_result(asyncio.CancelledError())
+        request = _NativePositionRequest(target, deadline, asyncio.get_running_loop().create_future())
+        batch[axis] = request
+        self._native_position_requests = batch
+        reached = False
+
+        async def seek(controller: BedController) -> None:
+            nonlocal reached
+            if self._native_position_requests is not batch:
+                return
+            if not isinstance(controller, Native633KeesonController):
+                raise ValueError("Reconnected controller no longer supports native 633 targets")
+            if any(r.dispatched_to is not None and r.dispatched_to is not controller for r in batch.values()):
+                raise ConnectionError("Native 633: cannot continue an active target on a new connection")
+            await controller.async_feedback_seek_many(
+                {key: r.target for key, r in batch.items()}, preparation_deadline=start_deadline
+            )
+            reached = True
+
+        def mark_dispatched() -> None:
+            for item in batch.values():
+                item.dispatched_to = self._controller
+
+        try:
+            while self._native_position_requests is batch:
+                # Previously dispatched goals may take longer than the start budget to reach.
+                # A new command must never extend the life of an unsent independent goal.
+                start_deadline = min(r.deadline for r in batch.values() if r.dispatched_to is None)
+                try:
+                    await self._async_execute_controller_operation(
+                        seek, cancel_running=True, skip_disconnect=False,
+                        raise_on_lock_cancel=False, enable_position_polling=False,
+                        read_positions_after_operation=False, operation_name="native_position",
+                        preparation_deadline=start_deadline, on_first_write=mark_dispatched,
+                    )
+                except CommandStartExpired as err:
+                    if self._native_position_requests is not batch:
+                        break
+                    now = time.monotonic()
+                    expired = [
+                        key for key, item in batch.items()
+                        if item.dispatched_to is None and item.deadline <= now
+                    ]
+                    for key in expired:
+                        batch.pop(key).result.set_result(err)
+                    if not expired or not any(r.dispatched_to is None for r in batch.values()):
+                        self._finish_native_position_requests(err)
+                        break
+                    # The stale packet never reached GATT. Only still-current explicit
+                    # goals participate in the replacement packet.
+                    continue
+                if self._native_position_requests is batch:
+                    self._finish_native_position_requests(None if reached else asyncio.CancelledError())
+                break
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if self._native_position_requests is batch or (caller is not None and caller.cancelling()):
+                self._cancel_native_position_request(axis, request)
+                raise
+            # A newer request owns the operation. An independent axis still
+            # waits for that operation even if the old task saw preemption first.
+        except Exception as err:
+            # A transport/write failure has ambiguous delivery. Do not replay a
+            # pending goal from this batch merely because the other axis changed.
+            if any(
+                item.dispatched_to is not None or self._native_position_requests.get(key) is item
+                for key, item in batch.items()
+            ):
+                self._finish_native_position_requests(err)
+            if request.result.done() and isinstance(request.result.result(), asyncio.CancelledError):
+                raise
+        try:
+            error = await asyncio.shield(request.result)
+        except asyncio.CancelledError:
+            self._cancel_native_position_request(axis, request)
+            raise
+        if error is not None:
+            raise error
+
+    def _cancel_native_position_request(self, axis: str, request: _NativePositionRequest) -> None:
+        if self._native_position_requests.get(axis) is request:
+            self._finish_native_position_requests(asyncio.CancelledError())
+            self._cancel_counter += 1
+            self._cancel_command.set()
+
     async def async_seek_position(
         self,
         position_key: str,
@@ -4139,6 +4342,8 @@ class AdjustableBedCoordinator:
         move_up_fn: Callable[[BedController], Coroutine[Any, Any, None]],
         move_down_fn: Callable[[BedController], Coroutine[Any, Any, None]],
         move_stop_fn: Callable[[BedController], Coroutine[Any, Any, None]],
+        *,
+        requested_at: float | None = None,
     ) -> None:
         """Seek to a target position using feedback loop control.
 
@@ -4160,7 +4365,14 @@ class AdjustableBedCoordinator:
             if isinstance(target_angle, bool) or not math.isfinite(target_angle) or not 0 <= target_angle <= 100:
                 raise ValueError("Position target must be finite and between 0 and 100")
 
-            preparation_deadline = time.monotonic() + CALIBRATED_COMMAND_START_TIMEOUT
+            start = time.monotonic() if requested_at is None else requested_at
+            preparation_deadline = start + CALIBRATED_COMMAND_START_TIMEOUT
+            if self.entry.data.get(CONF_NATIVE_633_POSITION) is True:
+                await self._async_track_position_request(
+                    position_key, target_angle,
+                    self._async_native_position(position_key, target_angle, preparation_deadline),
+                )
+                return
             _LOGGER.info(
                 "Calibrated position: queued %s target %.2f%%; maximum preparation age %.1f s",
                 position_key,
@@ -4170,7 +4382,7 @@ class AdjustableBedCoordinator:
 
             async def feedback_operation(controller: BedController) -> None:
                 # Recheck in the operation task, including any scheduling delay.
-                _check_command_start_deadline(preparation_deadline)
+                check_command_start_deadline(preparation_deadline)
                 if position_key not in controller.feedback_seek_axes:
                     raise ValueError("Reconnected controller no longer supports this position axis")
                 await controller.async_feedback_seek(position_key, target_angle)

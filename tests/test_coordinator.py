@@ -67,6 +67,7 @@ from custom_components.adjustable_bed.const import (
 from custom_components.adjustable_bed.coordinator import (
     BOND_LATCH_RETEST_AFTER,
     AdjustableBedCoordinator,
+    NoControllerError,
 )
 
 from .conftest import TEST_ADDRESS, TEST_NAME, make_controller_mock
@@ -4528,16 +4529,22 @@ class TestStopAfterCancel:
         mock_coordinator_connected,
         mock_bleak_client: MagicMock,
     ):
-        """Test stop_command handles not connected state gracefully."""
+        """A STOP that never reached the transport must fail for the caller."""
         coordinator = AdjustableBedCoordinator(hass, mock_config_entry)
         await coordinator.async_connect()
 
-        # Simulate disconnection by clearing the client reference
-        # This prevents async_ensure_connected from trying to reconnect
-        coordinator._client = None
+        with (
+            patch.object(coordinator, "async_ensure_connected", new=AsyncMock(return_value=False)),
+            pytest.raises(ConnectionError, match="STOP could not be sent"),
+        ):
+            await coordinator.async_stop_command()
 
-        # Should not raise, just log error
-        await coordinator.async_stop_command()
+        coordinator._controller = None
+        with (
+            patch.object(coordinator, "async_ensure_connected", new=AsyncMock(return_value=True)),
+            pytest.raises(NoControllerError, match="STOP could not be sent"),
+        ):
+            await coordinator.async_stop_command()
 
     async def test_execute_controller_command_cancels_running(
         self,

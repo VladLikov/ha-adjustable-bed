@@ -273,6 +273,7 @@ class AdjustableBedCover(AdjustableBedEntity, CoverEntity):
     """Cover entity for Adjustable Bed motor control."""
 
     entity_description: AdjustableBedCoverEntityDescription
+    _unrecorded_attributes = frozenset({"last_measured_at"})
     _attr_supported_features = (
         CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
     )
@@ -317,6 +318,13 @@ class AdjustableBedCover(AdjustableBedEntity, CoverEntity):
         return self._coordinator.position_data.get(self._position_key)
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Expose the last measurement and position request on feedback-enabled covers."""
+        if self._has_feedback_seek:
+            return self._coordinator.position_attributes(self._position_key)
+        return None
+
+    @property
     def _position_key(self) -> str:
         """Return the key to look up in position_data."""
         return self.entity_description.position_key or self.entity_description.key
@@ -342,8 +350,7 @@ class AdjustableBedCover(AdjustableBedEntity, CoverEntity):
         """Return if the cover is opening."""
         controller = self._coordinator.controller
         if self._has_feedback_seek and controller is not None:
-            axis, up = controller.position_motion
-            return axis == self._position_key and up is True
+            return controller.position_motion_for_axis(self._position_key) is True
         return self._is_moving and self._move_direction == "open"
 
     @property
@@ -351,8 +358,7 @@ class AdjustableBedCover(AdjustableBedEntity, CoverEntity):
         """Return if the cover is closing."""
         controller = self._coordinator.controller
         if self._has_feedback_seek and controller is not None:
-            axis, up = controller.position_motion
-            return axis == self._position_key and up is False
+            return controller.position_motion_for_axis(self._position_key) is False
         return self._is_moving and self._move_direction == "close"
 
     @property

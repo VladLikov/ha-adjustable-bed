@@ -792,10 +792,19 @@ class AdjustableBedButton(AdjustableBedEntity, ButtonEntity):
                     "No press function defined for button: %s", self.entity_description.key
                 )
                 return
-            await self._coordinator.async_execute_controller_command(
+            tracked_preset = (
+                self.entity_description.key in ("preset_flat", "preset_zero_g")
+                and bool(self._coordinator.feedback_seek_axes)
+            )
+            operation = self._coordinator.async_execute_controller_command(
                 self.entity_description.press_fn,
                 cancel_running=self.entity_description.cancel_movement,
+                expire_before_movement=tracked_preset,
             )
+            if tracked_preset:
+                await self._coordinator.async_track_bed_action(self.entity_description.key, operation)
+            else:
+                await operation
             _LOGGER.debug("Button action completed: %s", self.entity_description.key)
         except Exception:
             _LOGGER.exception(

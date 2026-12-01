@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,7 +17,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, CONF_DEVICE_ID
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 
@@ -253,14 +254,24 @@ async def handle_stop_all(call: ServiceCall) -> None:
     _LOGGER.info("Service stop_all called")
 
     missing_device_ids: list[str] = []
+    delivery_errors: list[str] = []
 
     for device_id in device_ids:
         coordinator = await _get_coordinator_from_device(hass, device_id)
         if coordinator:
-            await coordinator.async_stop_command()
+            try:
+                await coordinator.async_stop_command()
+            except Exception as err:
+                if len(device_ids) == 1:
+                    raise
+                # The remaining beds still need their own STOP.
+                delivery_errors.append(f"{device_id}: {err}")
         else:
             missing_device_ids.append(device_id)
 
+    if delivery_errors:
+        delivery_errors.extend(f"{device_id}: device not found" for device_id in missing_device_ids)
+        raise HomeAssistantError("STOP could not be delivered to " + ", ".join(delivery_errors))
     if missing_device_ids:
         raise ServiceValidationError(
             f"Could not find Adjustable Bed device(s) with ID(s): {', '.join(missing_device_ids)}",
@@ -272,6 +283,7 @@ async def handle_stop_all(call: ServiceCall) -> None:
 
 async def handle_set_position(call: ServiceCall) -> None:
     """Handle set_position service call."""
+    requested_at = time.monotonic()
     hass = call.hass
     device_ids = call.data.get(CONF_DEVICE_ID, [])
     motor = call.data[ATTR_MOTOR]
@@ -292,14 +304,17 @@ async def handle_set_position(call: ServiceCall) -> None:
                 translation_key="device_not_found",
                 translation_placeholders={"device_id": device_id},
             )
-        controller = await _get_controller_for_service(coordinator)
-
         # Get config entry for bed type and motor count
         entry = coordinator.entry
         bed_type = entry.data.get(CONF_BED_TYPE)
         motor_count = entry.data.get(CONF_MOTOR_COUNT, DEFAULT_MOTOR_COUNT)
         protocol_variant = entry.data.get(CONF_PROTOCOL_VARIANT)
-        supports_direct_position_control = controller.supports_direct_position_control
+        # Feedback axes are retained across idle disconnect. Their own seek
+        # connects under the command lock, where STOP can invalidate it.
+        supports_direct_position_control = False
+        if not coordinator.feedback_seek_axes:
+            controller = await _get_controller_for_service(coordinator)
+            supports_direct_position_control = controller.supports_direct_position_control
 
         # Validate bed supports position feedback
         if (
@@ -472,6 +487,7 @@ async def handle_set_position(call: ServiceCall) -> None:
             move_up_fn=config["move_up_fn"],  # type: ignore[arg-type]
             move_down_fn=config["move_down_fn"],  # type: ignore[arg-type]
             move_stop_fn=config["move_stop_fn"],  # type: ignore[arg-type]
+            requested_at=requested_at,
         )
 
 

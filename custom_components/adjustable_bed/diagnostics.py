@@ -227,5 +227,10 @@ async def async_get_config_entry_diagnostics(
         "auto_discovery_log": auto_discovery_log,
     }
 
+    if coordinator.feedback_seek_axes:
+        data["position_feedback"] = {
+            axis: coordinator.position_attributes(axis) for axis in coordinator.feedback_seek_axes
+        }
+
     # Redact sensitive data (partial MAC redaction - keeps OUI for debugging)
     return redact_data(data)  # type: ignore[no-any-return]
